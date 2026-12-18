@@ -188,14 +188,21 @@ def normal(field, t, rules):
         "soft viscose",
     ):
         t += " Lining"
+    if field == "Material" and re.fullmatch(
+        r"(?:fleece|cotton|denim|polyester|wool) fabric", t, re.I
+    ):
+        t = t.rsplit(" ", 1)[0]
     if field == "Front":
         t = re.sub(r"^front\s+", "", t, flags=re.I)
         t = re.sub(r"\bbuttoned\b", "Button", t, flags=re.I)
         t = re.sub(r"\bpull over\b", "Pullover", t, flags=re.I)
         t = re.sub(r"\bzip up\b", "Zipper", t, flags=re.I)
+        supplied = bool(re.search(r"\bclosure$", t, re.I))
         t = re.sub(r"\s+(?:style|closure)\s*(?:closure)?$", "", t, flags=re.I)
-        if re.search(
-            r"(button|buttons|zip|zipper|pullover|press stud|snap|toggle)$", t, re.I
+        if supplied or re.search(
+            r"\b(button|buttons|zip|zipper|pullover|press stud|snap|toggle|frog|magnetic|buckle|velcro|hook and eye|lace up|drawstring)$",
+            t,
+            re.I,
         ):
             t += " Closure"
     elif field == "Pockets":
@@ -207,11 +214,10 @@ def normal(field, t, rules):
             t += " Collar"
     elif field == "Cuffs":
         t = re.sub(
-            r"\b(?:buttoned|zipped|elastic)\b",
+            r"\b(?:buttoned|zipped)\b",
             lambda m: {
                 "buttoned": "Button",
                 "zipped": "Zipper",
-                "elastic": "Elasticated",
             }[m[0].lower()],
             t,
             flags=re.I,

@@ -37,6 +37,7 @@ STORE_DEFINITIONS = {
 def _build_store(prefix: str, default_url: str) -> dict:
     return {
         "STORE_URL": _get_secret(f"{prefix}_STORE_URL", default_url).rstrip("/"),
+        "AUTH_MODE": _get_secret(f"{prefix}_AUTH_MODE", "woo").strip().lower(),
         "CK": _get_secret(f"{prefix}_CK"),
         "CS": _get_secret(f"{prefix}_CS"),
         "WP_USER": _get_secret(f"{prefix}_WP_USER"),
@@ -57,4 +58,6 @@ IMAGE_QUALITY = max(60, min(100, int(_get_secret("IMAGE_QUALITY", "88"))))
 
 def missing_store_credentials(store: dict) -> list[str]:
     required = ["STORE_URL", "CK", "CS", "WP_USER", "WP_PASS"]
-    return [key for key in required if not store.get(key)]
+    if store.get("AUTH_MODE") == "wordpress":
+        required = ["STORE_URL", "WP_USER", "WP_PASS"]
+    return [key for key in required if not str(store.get(key) or "").strip()]

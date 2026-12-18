@@ -1,12 +1,12 @@
-# Product Studio 2.0
+# Product Studio 2.2
 
-Start with SETUP_FIRST.md. This Streamlit app prepares products from individual or batched WooCommerce and Shopify URLs, saved pages or manual input. No AI subscription, model download or text-generation service is used. Store writes require authorized WordPress and WooCommerce REST access.
+See the main setup guide. This Streamlit app prepares products from individual or batched WooCommerce and Shopify URLs, saved pages or manual input. No AI subscription, model download or text-generation service is used. Store writes require authorized WordPress and WooCommerce REST access.
 
 ## Workflow and boundaries
 
 - Import prepares up to two products together. Downloads and media transfers use bounded workers. A prepared product can go to multiple stores. Pause takes effect between batches. Store uploads run one product at a time.
 - Only one gallery source is used per page. Full images take priority over resized copies. Exact duplicates are filtered and close matches need visual review. A cover-only fallback may be incomplete. Default MAX_IMAGES 0 allows up to 60 candidates. The app processes images as square WebP. Use only images you have permission to reuse.
-- H1 supplies the name. Description contains one H2. If the heading is missing the title is suggested for review. Supplier paragraphs are excluded. Check the original and normalized specifications side by side. Missing facts and spelling outside the dictionary may require edits. Inner fabric is preserved when recognized.
+- H1 supplies the name. Description contains one H2. Missing headings are left blank for review. Supplier paragraphs are excluded. Check the original and normalized specifications side by side. Missing facts and spelling outside the dictionary may require edits. Inner fabric is preserved when recognized.
 - Rules has editable replacements and suggested prices. Check the included amounts in your store currency before approving. Prices are numeric. Decimal display is controlled by the shop. No currency conversion.
 - Selected global attributes use all store terms in the selected attribute order. Check terms on each store first. Store themes may change the final display. A new variable product uses one Any variation for the same price across selections. Separate jacket and trouser prices require the full store editor. This app does not bulk-edit existing live products or install a WordPress Quick Edit panel.
 - Duplicate checks use stable source SKUs and title checks. Store catalog indexing adds similarity checks for scanned pages. Scan subsequent pages to extend coverage. Similarity is approximate. Products imported by other tools may have different SKUs. Review flagged items before proceeding.

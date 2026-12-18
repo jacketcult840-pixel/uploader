@@ -124,6 +124,22 @@ def category_guess(cats, title, gender):
     return hits if len(hits) == 1 else []
 
 
+import time, hashlib, json
+
+_health = {}
+
+
+def signature(name):
+    return hashlib.sha256(
+        json.dumps(config.STORES[name], sort_keys=True).encode()
+    ).hexdigest()
+
+
+def health(name):
+    stamp, label = _health.get(signature(name), (0, "Not verified"))
+    return label if time.monotonic() - stamp < 180 else "Not verified"
+
+
 class Store:
     def __init__(self, name):
         self.name = name
@@ -133,19 +149,49 @@ class Store:
             raise ValueError("Store credentials missing. Check Secrets.")
         if urlsplit(self.base).scheme != "https" or urlsplit(self.base).username:
             raise ValueError("Set an HTTPS store URL.")
+        self.token = signature(name)
+        if self.cfg.get("AUTH_MODE", "woo") not in ("woo", "wordpress"):
+            raise ValueError("Use woo or wordpress for AUTH_MODE.")
         self.cache = {}
         self.session = requests.Session()
 
+    def probe(self):
+        for route in ("products", "products/attributes", "products/categories"):
+            rows = self.request("GET", route, params={"per_page": 1, "_fields": "id"})
+            if not isinstance(rows, list):
+                _health[self.token] = (time.monotonic(), "Unexpected response")
+                raise ValueError("Expected a product catalog list at " + route)
+        account = self.request("GET", "wp/v2/users/me", params={"_fields": "id"})
+        if not isinstance(account, dict) or not account.get("id"):
+            _health[self.token] = (time.monotonic(), "WP login failed")
+            raise ValueError("WordPress user could not be verified.")
+        _health[self.token] = (time.monotonic(), "Read access verified")
+
     def request(self, verb, path, **kw):
+        try:
+            return self._request(verb, path, **kw)
+        except Exception as exc:
+            code = re.search(r"HTTP [0-9]{3}", str(exc))
+            _health[self.token] = (
+                time.monotonic(),
+                "Failed" + (" " + code[0] if code else ""),
+            )
+            raise
+
+    def _request(self, verb, path, **kw):
         wp = path.startswith("wp/")
-        auth = ("WP_USER", "WP_PASS") if wp else ("CK", "CS")
+        auth = (
+            ("WP_USER", "WP_PASS")
+            if wp or self.cfg.get("AUTH_MODE") == "wordpress"
+            else ("CK", "CS")
+        )
         url = self.base + "/wp-json/" + ("" if wp else "wc/v3/") + path
         fn = requests.request if wp else self.session.request
         try:
             res = fn(
                 verb,
                 url,
-                auth=tuple(self.cfg[k] for k in auth),
+                auth=tuple(self.cfg[k].strip() for k in auth),
                 timeout=(10, 65),
                 allow_redirects=False,
                 **kw,
@@ -160,8 +206,35 @@ class Store:
                 reason = res.json().get("code", "")
             except Exception:
                 reason = ""
-            raise ValueError(f"{verb} {path} HTTP {res.status_code} {reason}")
-        return res.json()
+            reason = (
+                reason
+                if isinstance(reason, str)
+                and re.fullmatch(r"[a-zA-Z0-9_-]{1,65}", reason)
+                else ""
+            )
+            tip = ""
+            if res.status_code in (401, 403):
+                if reason:
+                    tip = (
+                        "Check "
+                        + (
+                            "WP Application Password and user permissions"
+                            if auth[0] == "WP_USER"
+                            else "WooCommerce read/write key and its user's product permissions"
+                        )
+                        + "."
+                    )
+                else:
+                    tip = "No REST error code. Check hosting/firewall logs, access rules and forwarding of the Authorization header."
+            if 300 <= res.status_code < 400:
+                tip = "Set STORE_URL to the final HTTPS domain."
+            raise ValueError(f"{verb} {path} HTTP {res.status_code} {reason} {tip}")
+        try:
+            return res.json()
+        except ValueError:
+            raise ValueError(
+                "Expected REST JSON. Check store domain, login redirects and hosting rules."
+            ) from None
 
     def pages(self, path, **params):
         for i in range(1, 1001):

@@ -14,7 +14,7 @@ from gallery import gallery, groups, prepare
 
 def heading(soup, title, host):
     for el in soup.select(
-        '#tab-description h2,.woocommerce-Tabs-panel--description h2,.product-description h2,.product__description h2,[itemprop="description"] h2,.rte h2'
+        '.product-desc h2,#tab-description h2,.woocommerce-Tabs-panel--description h2,.product-description h2,.product__description h2,[itemprop="description"] h2,.rte h2'
     ):
         if (
             el.find_parent(attrs={"hidden": True})
@@ -34,13 +34,15 @@ def heading(soup, title, host):
             re.findall(r"\w{3,}", t.casefold())
         ):
             return t
-    return title
+    return ""
 
 
 def suggest(title, hint):
     t = title.lower()
     w = bool(re.search(r"\b(?:women(?:['’]?s)?|female|ladies)\b", t))
     m = bool(re.search(r"\b(?:men(?:['’]?s)?|male)\b", t))
+    if "unisex" in t:
+        return "Unisex"
     if w != m:
         return "Women" if w else "Men"
     if w and m or "unisex" in t:
@@ -57,7 +59,9 @@ def attributes(gender, title):
         return ["Trouser Size"]
     if re.search(r"\bpants?\b", title, re.I):
         return ["Pant Size"]
-    return [gender + " Size"] if gender in ("Women", "Men") else ["Size", "Gender"]
+    if gender in ("Women", "Men"):
+        return [gender + " Size"]
+    return ["Size", "Gender"] if gender == "Unisex" else ["Size"]
 
 
 def parse_page(data, url, shop=False):
@@ -101,12 +105,48 @@ def parse_page(data, url, shop=False):
         "access denied|just a moment|404 not found|captcha", title, re.I
     ):
         raise ValueError("Missing or blocked product title.")
+    h2 = heading(soup, title, host)
+    meta = [
+        el.get_text(" ", strip=True)
+        for el in soup.select(
+            ".posted_in a,.woocommerce-breadcrumb a,.product_meta .gender"
+        )
+    ]
+    meta.extend(str(ld.get(k, "")) for k in ("category", "gender", "audience"))
+    meta.extend(
+        x.get("content", "")
+        for x in soup.select('meta[property="product:gender"],meta[itemprop="gender"]')
+    )
+    signals = {
+        x
+        for x in (
+            hint,
+            suggest(title, None),
+            suggest(h2, None),
+            suggest(" ".join(meta), None),
+        )
+        if x and x != "Review"
+    }
+    gender = (
+        next(iter(signals))
+        if len(signals) == 1
+        else "Review"
+        if signals
+        else "Unspecified"
+    )
+    design = soup.select_one('form.variations_form select[name*="design"]')
     return {
+        "design": [
+            o.get_text(" ", strip=True)
+            for o in design.select('option[value]:not([value=""])')
+        ]
+        if design
+        else [],
         "url": url,
         "title": title,
-        "h2": heading(soup, title, host),
+        "h2": h2,
         "raw": extract(soup, ld),
-        "gender": suggest(title, hint),
+        "gender": gender,
         "hint": hint,
         "gallery": arr,
         "method": source,
@@ -155,8 +195,18 @@ def prepare_product(url, mode, rules, prices, limit, saved=None, check=None):
         notes.append("Confirm gender and sizes.")
     if item["method"] in ("Cover only", "Product schema"):
         notes.append("Gallery fallback. Confirm completeness.")
-    if item["h2"] == item["title"]:
-        notes.append("H2 matches title or uses title fallback.")
+    if item["design"]:
+        notes.append(
+            "Source Design options: "
+            + ", ".join(item["design"])
+            + ". Separate prices are not imported. Check the base price and use WooCommerce for paid options."
+        )
+    if not item["h2"]:
+        notes.append(
+            "No product description H2 found. Enter a heading before approval."
+        )
+    elif item["h2"] == item["title"]:
+        notes.append("Source H2 matches H1.")
     if re.search(r"\b(?:suit|tracksuit|two piece|2 piece)\b", item["title"], re.I):
         notes.append(
             "Set detected. Use the full editor for optional pants or multiple prices."
@@ -194,7 +244,19 @@ def capture_import(blob, rules, prices):
         + "".join(
             "<li>" + escape(line) + "</li>" for line in dict.fromkeys(source["specs"])
         )
-        + '</div><form class="cart"></form></main>'
+        + '</div><form class="variations_form cart">'
+        + "".join(
+            '<select name="'
+            + escape(s["name"])
+            + '">'
+            + "".join(
+                '<option value="' + escape(v) + '">' + escape(v) + "</option>"
+                for v in s["values"]
+            )
+            + "</select>"
+            for s in source.get("choices", [])
+        )
+        + "</form></main>"
     )
     item = prepare_product(url, "Auto", rules, prices, 0, html.encode())
     item["method"] = "Browser preview"

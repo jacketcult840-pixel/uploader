@@ -9,7 +9,7 @@ import config, state, jobs
 from pipeline import attributes
 from gallery import process
 from spec_rules import normalize, defaults, PRICES, price
-from wordpress_uploader import Store, category_guess, validation
+from wordpress_uploader import health, signature, Store, category_guess, validation
 from http_client import canonical
 
 
@@ -110,16 +110,26 @@ def reset(j):
 rules = state.get("settings", "rules", defaults())
 prices = state.get("settings", "prices", PRICES)
 st.sidebar.title("Product Studio")
-st.sidebar.caption("VERSION 2.0   /   " + user)
+st.sidebar.caption("VERSION 2.2   /   " + user)
 page = st.sidebar.radio(
     "Workspace",
     ["Import", "Review", "Uploads", "Rules", "Store catalog", "Activity"],
     label_visibility="collapsed",
 )
 st.sidebar.divider()
-st.sidebar.caption("Connected stores")
-for n in connected:
-    st.sidebar.write("✓ " + n)
+st.sidebar.caption("Store access · last check within 3 minutes")
+status_box = st.sidebar.empty()
+
+
+def redraw():
+    with status_box.container():
+        for n in allowed:
+            label = health(n) if n in connected else "Not configured"
+            st.caption(n + " · " + label)
+
+
+redraw()
+st.sidebar.caption("Store catalog → Check connection. Read checks do not test uploads.")
 if not connected:
     st.sidebar.info("Preview mode. Add store keys in Secrets to upload.")
 if st.sidebar.button("Sign out"):
@@ -388,6 +398,13 @@ elif page == "Review":
     if "title" not in j:
         st.stop()
     for note in j.get("notes", []):
+        store_name = note.split(" · ")[0]
+        if (
+            "Check connection:" in note
+            and store_name in connected
+            and health(store_name) == "Read access verified"
+        ):
+            continue
         st.warning(note)
     col1, col2 = st.columns([1, 1.3])
     with col1:
@@ -419,10 +436,14 @@ elif page == "Review":
         sale = b.text_input(
             "Sale price (optional)", j.get("sale", ""), key=key + "sale"
         )
-        opts = ["Review", "Women", "Men", "Unisex"]
+        opts = ["Review", "Women", "Men", "Unisex", "Unspecified"]
         gender = st.selectbox(
             "Gender", opts, index=opts.index(j["gender"]), key=key + "g"
         )
+        if gender == "Unspecified":
+            st.caption(
+                "No explicit gender. Generic size only by default. Select Men, Women or Unisex to change this."
+            )
     st.subheader("Gallery")
     st.caption(
         "Check photo identity, resolution, order, watermarks and usage rights. Uncheck unwanted photos. A photo tagged Front becomes the cover."
@@ -477,10 +498,22 @@ elif page == "Review":
             store = Store(target)
 
             @st.cache_data(ttl=180, show_spinner=False)
-            def catalog(n, base):
-                return Store(n).catalog()
+            def catalog(n, token):
+                check = Store(n)
+                check.probe()
+                return check.catalog()
 
-            tax, category = catalog(target, store.base)
+            if health(target).startswith("Failed"):
+                if not st.button(
+                    "Retry connection · " + target, key=key + target + "retry"
+                ):
+                    raise ValueError(
+                        health(target)
+                        + " · Check Store catalog for details or retry here."
+                    )
+            if health(target) != "Read access verified":
+                catalog.clear(target, signature(target))
+            tax, category = catalog(target, signature(target))
             catalogs.append([x["name"] for x in tax])
             ids = {c["id"]: c["name"] + " (#" + str(c["id"]) + ")" for c in category}
             suggested = j["cats"].get(target) or category_guess(category, title, gender)
@@ -493,6 +526,7 @@ elif page == "Review":
             )
         except Exception as e:
             issues.append(target + " · " + str(e))
+    redraw()
     choices = [
         "Men Size",
         "Women Size",
@@ -579,7 +613,11 @@ elif page == "Review":
     if c2.button("Approve for upload", type="primary"):
         try:
             validation(candidate)
-            if issues or not targets or not all(cats.get(t) for t in targets):
+            if issues:
+                raise ValueError(
+                    "Store verification failed. Open Store catalog to retry. No upload sent."
+                )
+            if not targets or not all(cats.get(t) for t in targets):
                 raise ValueError(
                     "Select a connected store and category for each target."
                 )
@@ -785,9 +823,15 @@ elif page == "Store catalog":
         st.stop()
     name = st.selectbox("Store", connected)
     s = Store(name)
+    st.caption(
+        "Authentication · "
+        + s.cfg.get("AUTH_MODE", "woo")
+        + " · Checks products, attributes, categories and WordPress identity. No test writes."
+    )
     if st.button("Check connection and refresh terms"):
         try:
             st.cache_data.clear()
+            s.probe()
             at, ct = s.catalog()
             st.write(f"{len(at)} attributes · {len(ct)} categories")
             st.dataframe(
@@ -805,6 +849,7 @@ elif page == "Store catalog":
             )
         except Exception as e:
             st.error(str(e))
+    redraw()
     if admin:
         st.subheader("Optional duplicate index")
         st.caption(
