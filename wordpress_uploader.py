@@ -1,7 +1,7 @@
 from __future__ import annotations
 from decimal import Decimal
 from html import escape, unescape
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
 from concurrent.futures import ThreadPoolExecutor
 import threading, re, requests, unicodedata
 from difflib import SequenceMatcher
@@ -140,6 +140,24 @@ def health(name):
     return label if time.monotonic() - stamp < 180 else "Not verified"
 
 
+def check_store(name):
+    from datetime import datetime, timezone
+
+    row = {
+        "Store": name,
+        "UTC": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        store = Store(name)
+        store.probe()
+        row["Result"] = "Read access verified"
+    except ValueError as exc:
+        row["Result"] = str(exc)
+    except Exception as exc:
+        row["Result"] = type(exc).__name__
+    return row
+
+
 class Store:
     def __init__(self, name):
         self.name = name
@@ -155,8 +173,11 @@ class Store:
         self.cache = {}
         self.session = requests.Session()
 
-    def probe(self):
+    def probe(self, full=False):
         for route in ("products", "products/attributes", "products/categories"):
+            if full and route != "products":
+                self.taxonomy(route)
+                continue
             rows = self.request("GET", route, params={"per_page": 1, "_fields": "id"})
             if not isinstance(rows, list):
                 _health[self.token] = (time.monotonic(), "Unexpected response")
@@ -188,20 +209,59 @@ class Store:
         url = self.base + "/wp-json/" + ("" if wp else "wc/v3/") + path
         fn = requests.request if wp else self.session.request
         try:
-            res = fn(
-                verb,
-                url,
-                auth=tuple(self.cfg[k].strip() for k in auth),
-                timeout=(10, 65),
-                allow_redirects=False,
-                **kw,
-            )
+            redirected = False
+            for attempt in range(3):
+                res = fn(
+                    verb,
+                    url,
+                    auth=tuple(self.cfg[k].strip() for k in auth),
+                    timeout=(10, 65),
+                    allow_redirects=False,
+                    **kw,
+                )
+                if verb != "GET" or attempt == 2:
+                    break
+                if res.status_code in (502, 503, 504) and not res.headers.get(
+                    "Retry-After"
+                ):
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
+                if res.status_code in (301, 302, 307, 308) and not redirected:
+                    original = urlsplit(url)
+                    destination = urlsplit(
+                        urljoin(url, res.headers.get("Location", ""))
+                    )
+                    # Rebuild the request locally. Only a trailing slash may change.
+                    if (
+                        destination.scheme == "https"
+                        and destination.netloc == original.netloc
+                        and destination.path == original.path + "/"
+                        and not destination.fragment
+                        and destination.query in ("", urlsplit(res.url).query)
+                    ):
+                        redirected = True
+                        url += "/"
+                        continue
+                break
         except requests.RequestException as e:
             raise ValueError(
                 "Store connection failed. Verify store before retry. "
                 + type(e).__name__
             ) from None
-        if not 200 <= res.status_code < 300:
+        ctype = str(res.headers.get("Content-Type", "")).split(";")[0].lower()
+        if not 200 <= res.status_code < 300 or ctype == "text/html":
+            from datetime import datetime, timezone
+
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            rid = str(res.headers.get("x-hcdn-request-id", ""))
+            rid = rid if re.fullmatch(r"[A-Za-z0-9_.-]{5,110}", rid) else ""
+            bot = bool(
+                re.search(
+                    r"<title[^>]*>\s*Bot Verification\s*</title>",
+                    str(res.text)[:8192],
+                    re.I,
+                )
+            )
             try:
                 reason = res.json().get("code", "")
             except Exception:
@@ -227,7 +287,27 @@ class Store:
                 else:
                     tip = "No REST error code. Check hosting/firewall logs, access rules and forwarding of the Authorization header."
             if 300 <= res.status_code < 400:
-                tip = "Set STORE_URL to the final HTTPS domain."
+                tip = "Redirect stopped. Check CDN or hosting rules. No credentials forwarded."
+                try:
+                    dest = urlsplit(urljoin(url, res.headers.get("Location", "")))
+                    if dest.hostname and re.fullmatch("[a-zA-Z0-9.-]+", dest.hostname):
+                        tip += " Target host " + dest.hostname
+                        tip += (
+                            " · same API path"
+                            if dest.path.rstrip("/") == urlsplit(url).path.rstrip("/")
+                            else " · different path"
+                        )
+                except ValueError:
+                    pass
+            if bot:
+                tip = "Bot Verification page received. Check CDN bot filtering with hosting support."
+            elif ctype == "text/html" and not reason and res.status_code == 403:
+                tip = "HTML denial instead of REST JSON. Check CDN or hosting logs."
+            elif 200 <= res.status_code < 300:
+                tip = "HTML instead of JSON. Check the API route and hosting rules."
+            tip += " | " + stamp + " | " + verb + " " + url
+            if rid:
+                tip += " | x-hcdn-request-id " + rid
             raise ValueError(f"{verb} {path} HTTP {res.status_code} {reason} {tip}")
         try:
             return res.json()
@@ -261,7 +341,7 @@ class Store:
         for pos, label in enumerate(p["attrs"] + list(p.get("details", {}))):
             hits = [
                 a
-                for a in self.catalog()[0]
+                for a in self.taxonomy("products/attributes")
                 if key(a["name"]) == key(label)
                 or key(a.get("slug", "").removeprefix("pa_").replace("_", " "))
                 == key(label)

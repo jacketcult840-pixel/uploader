@@ -110,7 +110,7 @@ def reset(j):
 rules = state.get("settings", "rules", defaults())
 prices = state.get("settings", "prices", PRICES)
 st.sidebar.title("Product Studio")
-st.sidebar.caption("VERSION 2.2.1   /   " + user)
+st.sidebar.caption("VERSION 2.2.3   /   " + user)
 page = st.sidebar.radio(
     "Workspace",
     ["Import", "Review", "Uploads", "Rules", "Store catalog", "Activity"],
@@ -472,6 +472,7 @@ elif page == "Review":
         with cols[n % 4]:
             try:
                 from PIL import Image
+
                 payload = state.content(pic)
                 with Image.open(io.BytesIO(payload)) as encoded:
                     output_size = encoded.size
@@ -499,6 +500,7 @@ elif page == "Review":
     )
     cats = {}
     catalogs = []
+    review_stores = {}
     issues = []
     for target in targets:
         try:
@@ -507,7 +509,7 @@ elif page == "Review":
             @st.cache_data(ttl=180, show_spinner=False)
             def catalog(n, token):
                 check = Store(n)
-                check.probe()
+                check.probe(full=True)
                 return check.catalog()
 
             if health(target).startswith("Failed"):
@@ -521,6 +523,8 @@ elif page == "Review":
             if health(target) != "Read access verified":
                 catalog.clear(target, signature(target))
             tax, category = catalog(target, signature(target))
+            store.cache["products/attributes"] = tax
+            review_stores[target] = store
             catalogs.append([x["name"] for x in tax])
             ids = {c["id"]: c["name"] + " (#" + str(c["id"]) + ")" for c in category}
             suggested = j["cats"].get(target) or category_guess(category, title, gender)
@@ -629,7 +633,7 @@ elif page == "Review":
                     "Select a connected store and category for each target."
                 )
             for n in targets:
-                Store(n).attrs(candidate)
+                review_stores[n].attrs(candidate)
             candidate.update(approved=True, status="Approved", ack=ack, results={})
             state.event(user, "", j["input"], "Approved", title)
             refresh(candidate)
@@ -828,6 +832,30 @@ elif page == "Store catalog":
     if not connected:
         st.info("Add credentials to Streamlit Secrets first.")
         st.stop()
+    if admin:
+        if st.button(
+            "Check all stores once",
+            help="Read-only. Checks each configured store without downloading its terms or images.",
+        ):
+            from wordpress_uploader import check_store
+
+            with (
+                st.spinner("Checking store access…"),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                st.session_state.store_report = list(pool.map(check_store, connected))
+        if st.session_state.get("store_report"):
+            with st.expander("Last all-store report · UTC", expanded=True):
+                for row in st.session_state.store_report:
+                    if row["Store"] in connected:
+                        st.write(row["Store"], row["UTC"])
+                        st.code(row["Result"], language=None, wrap_lines=True)
+                st.download_button(
+                    "Download support report",
+                    json.dumps(st.session_state.store_report, indent=2),
+                    "store-access.json",
+                    "application/json",
+                )
     name = st.selectbox("Store", connected)
     s = Store(name)
     st.caption(
@@ -838,7 +866,7 @@ elif page == "Store catalog":
     if st.button("Check connection and refresh terms"):
         try:
             st.cache_data.clear()
-            s.probe()
+            s.probe(full=True)
             at, ct = s.catalog()
             st.write(f"{len(at)} attributes · {len(ct)} categories")
             st.dataframe(
