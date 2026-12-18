@@ -1,0 +1,476 @@
+from __future__ import annotations
+from decimal import Decimal
+from html import escape, unescape
+from urllib.parse import urlsplit
+from concurrent.futures import ThreadPoolExecutor
+import threading, re, requests, unicodedata
+from difflib import SequenceMatcher
+from bs4 import BeautifulSoup
+import state, config
+from http_client import canonical, get
+from gallery import process, similar
+from text_clean import clean_line
+
+locks = [threading.Lock() for _ in range(32)]
+
+
+class Duplicate(ValueError):
+    pass
+
+
+def key(s):
+    return " ".join(re.findall(r"\w+", unescape(s).casefold()))
+
+
+def slug(t):
+    s = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode()
+    return re.sub("[^a-z0-9]+", "-", s.lower()).strip("-")[:85] or "product"
+
+
+def price_text(s):
+    s = str(s).strip()
+    if not re.fullmatch(r"\d{1,7}(?:\.\d{1,2})?", s) or Decimal(s) <= 0:
+        raise ValueError("Enter a positive price with up to two decimals.")
+    return re.sub(r"\.00$", "", s)
+
+
+def sku_for(url):
+    return "TMA-" + state.digest(canonical(url))[:16].upper()
+
+
+def validation(p):
+    for f in ("title", "h2", "spec"):
+        if not p.get(f, "").strip() or re.search(
+            r"<[^>]*>|\[/?(?:script|gallery|products?)\b|\ufffd|please select",
+            p[f],
+            re.I,
+        ):
+            raise ValueError(
+                "Check " + f + " for missing text, placeholders or markup."
+            )
+    if "\n" in p["h2"] or len(p["h2"]) > 300:
+        raise ValueError("Enter one heading only.")
+    if not re.search("^Material: .+", p["spec"], re.M):
+        raise ValueError("A verified Material line is required.")
+    if any(
+        not re.fullmatch(r"[^:<>]+:\s*\S.*", v) and not re.fullmatch(r"\[[\w -]+\]", v)
+        for v in p["spec"].splitlines()
+        if v.strip()
+    ):
+        raise ValueError("Use one Label: Value per specification line.")
+    if p.get("gender") == "Review":
+        raise ValueError("Select Men, Women or Unisex.")
+    price_text(p["price"])
+    if p.get("sale") and Decimal(price_text(p["sale"])) >= Decimal(str(p["price"])):
+        raise ValueError("Sale price must be lower than regular price.")
+    if not p["attrs"] or len(set(p["attrs"])) != len(p["attrs"]):
+        raise ValueError("Select ordered attributes.")
+    if sum(i["enabled"] for i in p["photos"]) < p.get("minimum", 1):
+        raise ValueError("Too few enabled images.")
+    if sum(i.get("angle") == "Front" for i in p["photos"] if i["enabled"]) > 1:
+        raise ValueError("Select at most one Front photo.")
+
+
+def specs_html(spec):
+    rows = []
+    for line in spec.splitlines():
+        if line.startswith("["):
+            rows.append("<strong>" + escape(line.strip("[]")) + "</strong>")
+        elif line.strip():
+            rows.append(escape(line))
+    return "<strong>Product Specifications:</strong><br><br>" + "<br>".join(rows)
+
+
+def category_guess(cats, title, gender):
+    t = key(title)
+    names = [key(c["name"]) for c in cats]
+
+    def stem(s):
+        return (
+            re.sub(r"\b(women|men) s\b", r"\1", s)
+            .replace("womens ", "women ")
+            .replace("mens ", "men ")
+        )
+
+    kinds = [
+        "leather jacket",
+        "denim jacket",
+        "varsity jacket",
+        "bomber jacket",
+        "track jacket",
+        "hoodie",
+        "sweatshirt",
+        "peacoat",
+        "coat",
+        "blazer",
+        "jacket",
+        "shirt",
+        "vest",
+        "suit",
+    ]
+    g = gender.lower() if gender in ("Women", "Men") else ""
+    for prefix in [g, ""] if g else [""]:
+        for kind in kinds:
+            if not re.search(r"\b" + kind + r"\b", t):
+                continue
+            hits = [
+                c["id"]
+                for c, n in zip(cats, names)
+                if stem(n).rstrip("s") == (prefix + " " + kind).strip()
+            ]
+            if len(hits) == 1:
+                return hits
+    hits = [c["id"] for c, n in zip(cats, names) if n == g and g]
+    return hits if len(hits) == 1 else []
+
+
+class Store:
+    def __init__(self, name):
+        self.name = name
+        self.cfg = config.STORES[name]
+        self.base = self.cfg["STORE_URL"].rstrip("/")
+        if config.missing_store_credentials(self.cfg):
+            raise ValueError("Store credentials missing. Check Secrets.")
+        if urlsplit(self.base).scheme != "https" or urlsplit(self.base).username:
+            raise ValueError("Set an HTTPS store URL.")
+        self.cache = {}
+        self.session = requests.Session()
+
+    def request(self, verb, path, **kw):
+        wp = path.startswith("wp/")
+        auth = ("WP_USER", "WP_PASS") if wp else ("CK", "CS")
+        url = self.base + "/wp-json/" + ("" if wp else "wc/v3/") + path
+        fn = requests.request if wp else self.session.request
+        try:
+            res = fn(
+                verb,
+                url,
+                auth=tuple(self.cfg[k] for k in auth),
+                timeout=(10, 65),
+                allow_redirects=False,
+                **kw,
+            )
+        except requests.RequestException as e:
+            raise ValueError(
+                "Store connection failed. Verify store before retry. "
+                + type(e).__name__
+            ) from None
+        if not 200 <= res.status_code < 300:
+            try:
+                reason = res.json().get("code", "")
+            except Exception:
+                reason = ""
+            raise ValueError(f"{verb} {path} HTTP {res.status_code} {reason}")
+        return res.json()
+
+    def pages(self, path, **params):
+        for i in range(1, 1001):
+            rows = self.request("GET", path, params=dict(params, per_page=100, page=i))
+            if not isinstance(rows, list):
+                raise ValueError("Unexpected store response.")
+            yield from rows
+            if len(rows) < 100:
+                return
+        raise ValueError("Page limit reached.")
+
+    def taxonomy(self, path):
+        if path not in self.cache:
+            self.cache[path] = list(self.pages(path))
+        return self.cache[path]
+
+    def catalog(self):
+        return self.taxonomy("products/attributes"), self.taxonomy(
+            "products/categories"
+        )
+
+    def attrs(self, p):
+        opts = []
+        for pos, label in enumerate(p["attrs"] + list(p.get("details", {}))):
+            hits = [
+                a
+                for a in self.catalog()[0]
+                if key(a["name"]) == key(label)
+                or key(a.get("slug", "").removeprefix("pa_").replace("_", " "))
+                == key(label)
+            ]
+            if len(hits) != 1:
+                raise ValueError("Missing/ambiguous global attribute: " + label)
+            aid = hits[0]["id"]
+            values = [
+                unescape(t["name"])
+                for t in self.taxonomy(f"products/attributes/{aid}/terms")
+            ]
+            if label in p.get("details", {}):
+                values = [x for x in values if key(x) == key(p["details"][label])]
+            if not values:
+                raise ValueError("No matching terms: " + label)
+            opts.append(
+                dict(
+                    id=aid,
+                    position=pos,
+                    visible=True,
+                    variation=label in p["attrs"],
+                    options=values,
+                )
+            )
+        return opts
+
+    def index(self, page, photos=False):
+        rows = self.request(
+            "GET",
+            "products",
+            params={
+                "page": page,
+                "per_page": 100,
+                "orderby": "id",
+                "order": "asc",
+                "status": "any",
+                "_fields": "id,name,images,sku",
+            },
+        )
+
+        def entry(row):
+            sig = None
+            pic = next(iter(row.get("images", [])), {}).get("src")
+            if photos and pic:
+                try:
+                    sig = process(get(pic, 20000000)[0], pic)["sig"]
+                except Exception:
+                    pass
+            state.put("index:" + self.base, str(row["id"]), [row["name"], sig])
+            return bool(sig)
+
+        with ThreadPoolExecutor(3) as pool:
+            count = sum(pool.map(entry, rows))
+        return len(rows), count
+
+    def find(self, sku):
+        rows = self.request("GET", "products", params={"sku": sku, "status": "any"})
+        return next((r for r in rows if r.get("sku") == sku), None)
+
+    def duplicate(self, p, exclude=0):
+        t = key(p["title"])
+        for r in self.pages(
+            "products", search=p["title"], status="any", _fields="id,name"
+        ):
+            if r["id"] != exclude and key(r["name"]) == t:
+                raise Duplicate("Same title on " + self.name + " #" + str(r["id"]))
+        flags = []
+        for pid, (name, sig) in state.items("index:" + self.base):
+            if int(pid) == exclude:
+                continue
+            n = key(name)
+            if t == n:
+                raise Duplicate(
+                    "Indexed title match #" + pid + ". Refresh the index if stale."
+                )
+            if (
+                sig
+                and any(
+                    similar(sig, i["sig"]) for i in p.get("photos", []) if i["enabled"]
+                )
+            ) or (
+                abs(len(n) - len(t)) < 14 and SequenceMatcher(None, t, n).ratio() > 0.89
+            ):
+                flags.append("#" + pid + " " + name)
+        return flags
+
+    def media(self, pid, photo, title, n):
+        file = slug(title) + "-" + photo["hash"][:12] + ".webp"
+        mime = {
+            "Content-Disposition": f'attachment; filename="{file}"',
+            "Content-Type": "image/webp",
+        }
+        return self.request(
+            "POST",
+            "wp/v2/media",
+            params={"post": pid},
+            headers=mime,
+            data=state.content(photo),
+        )["id"]
+
+
+def build(p, attrs, cats, sku):
+    return {
+        "type": "variable",
+        "status": "draft",
+        "name": p["title"],
+        "sku": sku,
+        "description": "<h2>" + escape(p["h2"]) + "</h2>",
+        "short_description": specs_html(p["spec"]),
+        "categories": [{"id": i} for i in cats],
+        "attributes": attrs,
+        "meta_data": [
+            {"key": k, "value": v}
+            for k, v in {
+                "tma_source_hash": state.digest(canonical(p["url"])),
+                "tma_source_url": canonical(p["url"]),
+                "_yoast_wpseo_title": p["title"],
+                "_yoast_wpseo_focuskw": p["title"],
+            }.items()
+        ],
+    }
+
+
+def wildcard(p, attrs, sku):
+    return dict(
+        sku=sku + "-V1",
+        regular_price=price_text(p["price"]),
+        sale_price=price_text(p["sale"]) if p.get("sale") else "",
+        attributes=[{"id": a["id"], "option": ""} for a in attrs if a["variation"]],
+    )
+
+
+def verify(parent, v, body, variation):
+    def check(ok, why):
+        if not ok:
+            raise ValueError("Verification failed: " + why)
+
+    check(
+        parent["type"] == "variable"
+        and parent["sku"] == body["sku"]
+        and unescape(parent["name"]) == body["name"],
+        "product identity",
+    )
+    soup = BeautifulSoup(parent["description"], "lxml")
+    check(
+        len(soup.select("h2")) == 1
+        and soup.get_text(" ", strip=True)
+        == BeautifulSoup(body["description"], "lxml").get_text(" ", strip=True),
+        "H2",
+    )
+    check(
+        clean_line(
+            BeautifulSoup(parent["short_description"], "lxml").get_text(" ", strip=True)
+        )
+        == clean_line(
+            BeautifulSoup(body["short_description"], "lxml").get_text(" ", strip=True)
+        ),
+        "specifications",
+    )
+    check(
+        [i["id"] for i in parent["images"]] == [i["id"] for i in body["images"]],
+        "photo order",
+    )
+    check(
+        {c["id"] for c in parent["categories"]}
+        == {c["id"] for c in body["categories"]},
+        "categories",
+    )
+
+    def attr(a):
+        return (a["id"], a["variation"], set(unescape(t) for t in a["options"]))
+
+    check(
+        [attr(a) for a in sorted(parent["attributes"], key=lambda x: x["position"])]
+        == [attr(a) for a in body["attributes"]],
+        "global attributes",
+    )
+    check(v["sku"] == variation["sku"] and v.get("status") == "publish", "variation")
+    # WooCommerce omits wildcard entries from some REST responses.
+    allowed = {a["id"] for a in variation["attributes"]}
+    check(
+        bool(allowed)
+        and all(a["id"] in allowed and a["option"] == "" for a in v["attributes"]),
+        "wildcard",
+    )
+    check(parent.get("variations") == [v["id"]], "single linked variation")
+    for k in ["regular_price", "sale_price"]:
+        check(Decimal(v.get(k) or 0) == Decimal(variation[k] or 0), k)
+    check(v.get("stock_status") == "instock", "variation stock")
+
+
+def upload(store, p, cats, publish=False, ack=False):
+    validation(p)
+    if not p.get("approved"):
+        raise ValueError("Review and approve this product first.")
+    if not cats:
+        raise ValueError("Choose a product category.")
+    sku = sku_for(p["url"])
+    path = "products"
+    with locks[int(sku[-2:], 16) % len(locks)]:
+        old = store.find(sku)
+        if old:
+            if not any(
+                m["key"] == "tma_source_hash"
+                and m["value"] == state.digest(canonical(p["url"]))
+                for m in old["meta_data"]
+            ):
+                raise Duplicate("SKU belongs to a different product.")
+            if old["status"] != "draft":
+                raise Duplicate(
+                    "Already exists #" + str(old["id"]) + " (" + old["status"] + ")"
+                )
+            if old["type"] != "variable":
+                raise ValueError("Draft type changed. Review in WooCommerce.")
+        flags = store.duplicate(p, old["id"] if old else 0)
+        if flags and not ack:
+            raise ValueError("Possible duplicate: " + ", ".join(flags[:4]))
+        attrs = store.attrs(p)
+        body = build(p, attrs, cats, sku)
+        variation = wildcard(p, attrs, sku)
+        if not old:
+            old = store.request("POST", path, json=body)
+        pid = old["id"]
+        route = f"products/{pid}"
+        vp = route + "/variations"
+
+        def current():
+            vs = store.request("GET", vp, params={"status": "any", "per_page": 2})
+            if len(vs) > 1 or vs and vs[0]["sku"] != variation["sku"]:
+                raise ValueError("Draft variation changed. Review manually.")
+            return vs
+
+        vs = current()
+        photos = [i for i in p["photos"] if i["enabled"]]
+        photos.sort(key=lambda i: i["angle"] != "Front")
+        known = list(store.pages("wp/v2/media", parent=pid, media_type="image"))
+
+        def send(pair):
+            n, photo = pair
+            mid = next(
+                (m["id"] for m in known if photo["hash"][:12] in m["source_url"]), None
+            )
+            if not mid:
+                mid = store.media(pid, photo, p["title"], n)
+            suffix = (
+                photo["angle"] if photo["angle"] != "Unspecified" else "View " + str(n)
+            )
+            return {"id": mid, "alt": p["title"] + " — " + suffix}
+
+        with ThreadPoolExecutor(3) as pool:
+            body["images"] = list(pool.map(send, enumerate(photos, 1)))
+        if store.request("GET", route)["status"] != "draft":
+            raise ValueError("Draft status changed. Stopped.")
+        store.request("PUT", route, json=body)
+        store.request(
+            "PUT" if vs else "POST",
+            vp + ("/" + str(vs[0]["id"]) if vs else ""),
+            json=variation,
+        )
+        parent = store.request("GET", route)
+        vs = current()
+        if len(vs) != 1 or parent["status"] != "draft":
+            raise ValueError("Draft or variation incomplete.")
+        verify(parent, vs[0], body, variation)
+        if publish:
+            if not parent.get("price") or parent.get("stock_status") != "instock":
+                raise ValueError(
+                    "Draft price or stock not synchronized. Retry the draft after WooCommerce sync."
+                )
+            store.request("PUT", route, json={"status": "publish"})
+            parent = store.request("GET", route)
+            if (
+                parent["status"] != "publish"
+                or not parent.get("purchasable")
+                or not parent.get("price")
+            ):
+                raise ValueError("Check published product manually #" + str(pid))
+            verify(parent, current()[0], body, variation)
+        return {
+            "status": parent["status"],
+            "id": pid,
+            "link": parent["permalink"],
+            "sku": sku,
+            "variation": vs[0]["id"],
+        }
