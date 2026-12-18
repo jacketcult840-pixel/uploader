@@ -186,11 +186,8 @@ def process(data, src):
         rgb = Image.new("RGB", im.size, "white")
         rgb.paste(rgba, mask=rgba.getchannel("A"))
         sig = signature(rgb)
-        out = (
-            ImageOps.pad(rgb, (config.IMAGE_SIZE, config.IMAGE_SIZE), color="white")
-            if max(im.size) == config.IMAGE_SIZE
-            else ImageOps.pad(rgb, (max(im.size),) * 2, color="white")
-        )
+        out = ImageOps.pad(rgb, (config.IMAGE_SIZE, config.IMAGE_SIZE),
+                           method=Image.Resampling.LANCZOS, color="white")
         buf = io.BytesIO()
         out.save(buf, "WEBP", quality=config.IMAGE_QUALITY, method=4)
         b = buf.getvalue()

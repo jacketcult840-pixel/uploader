@@ -110,7 +110,7 @@ def reset(j):
 rules = state.get("settings", "rules", defaults())
 prices = state.get("settings", "prices", PRICES)
 st.sidebar.title("Product Studio")
-st.sidebar.caption("VERSION 2.2   /   " + user)
+st.sidebar.caption("VERSION 2.2.1   /   " + user)
 page = st.sidebar.radio(
     "Workspace",
     ["Import", "Review", "Uploads", "Rules", "Store catalog", "Activity"],
@@ -471,11 +471,18 @@ elif page == "Review":
             cols = st.columns(4)
         with cols[n % 4]:
             try:
-                st.image(state.content(pic), width="stretch")
+                from PIL import Image
+                payload = state.content(pic)
+                with Image.open(io.BytesIO(payload)) as encoded:
+                    output_size = encoded.size
+                st.image(payload, width="stretch")
             except OSError:
                 st.error("File unavailable. Reimport.")
                 st.stop()
-            st.caption(" × ".join(map(str, pic["size"])))
+            st.caption("Original · " + " × ".join(map(str, pic["size"])))
+            st.caption("Upload · " + " × ".join(map(str, output_size)) + " WebP")
+            if output_size != (config.IMAGE_SIZE, config.IMAGE_SIZE):
+                st.warning("Older preview. Reimport the source to apply the new size.")
             pk = key + str(n)
             enabled = st.checkbox("Include", pic["enabled"], key=pk + "enabled")
             pos = st.number_input("Position", 1, 100, n + 1, key=pk + "pos")
