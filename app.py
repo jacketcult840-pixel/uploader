@@ -6,6 +6,7 @@ st.set_page_config(page_title="Product Studio | TMA", page_icon="🧥", layout="
 import json, hmac, time, io, zipfile
 from concurrent.futures import ThreadPoolExecutor
 import config, state, jobs
+from classic_upload import OPTIONS, local_attributes, category_ids, check_title
 from pipeline import attributes
 from gallery import process
 from spec_rules import normalize, defaults, PRICES, price
@@ -110,7 +111,7 @@ def reset(j):
 rules = state.get("settings", "rules", defaults())
 prices = state.get("settings", "prices", PRICES)
 st.sidebar.title("Product Studio")
-st.sidebar.caption("VERSION 2.3   /   " + user)
+st.sidebar.caption("VERSION 2.4   /   " + user)
 page = st.sidebar.radio(
     "Workspace",
     ["Import", "Review", "Uploads", "Rules", "Store catalog", "Activity"],
@@ -129,9 +130,7 @@ def redraw():
 
 
 redraw()
-st.sidebar.caption(
-    "Review loads the selected catalog automatically. Full checks are optional."
-)
+st.sidebar.caption("Classic uses local options. Store connection checks are optional.")
 if not connected:
     st.sidebar.info("Preview mode. Add store keys in Secrets to upload.")
 if st.sidebar.button("Sign out"):
@@ -216,10 +215,13 @@ if page == "Import":
         )
         c1, c2 = st.columns([1, 2])
         mode = c1.selectbox("Source", ["Auto", "WordPress", "Shopify"])
-        targets = c2.multiselect(
-            "Check duplicates on these stores", connected, default=connected[:1]
-        )
+        targets = c2.multiselect("Target stores", connected, default=[])
         c1, c2, c3 = st.columns(3)
+        classic_import = st.checkbox(
+            "Classic · check duplicates at upload",
+            True,
+            help="No store requests during import. Uncheck to use the live catalog workflow.",
+        )
         limit = c1.number_input(
             "Image limit · 0 = all up to 60", 0, 60, config.MAX_IMAGES
         )
@@ -234,7 +236,14 @@ if page == "Import":
             if limit and minimum > limit:
                 raise ValueError("Minimum exceeds image limit.")
             count = jobs.enqueue(
-                user, urls.splitlines(), mode, targets, limit, minimum, recheck
+                user,
+                urls.splitlines(),
+                mode,
+                targets,
+                limit,
+                minimum,
+                recheck,
+                classic_import,
             )
             flash(f"{count} new URLs queued. Press Start / resume.")
         except Exception as e:
@@ -500,12 +509,32 @@ elif page == "Review":
         default=[n for n in j["targets"] if n in connected],
         key=key + "targets",
     )
+    flow = st.selectbox(
+        "Upload method",
+        ["Classic", "Live catalog"],
+        index=0 if j.get("classic", True) else 1,
+        key=key + "flow",
+    )
+    classic = flow == "Classic"
+    if classic:
+        st.info(
+            "Local product attributes · no store lookup during review. Duplicate check runs when you upload. Use Live catalog for global attributes and category menus."
+        )
     cats = {}
     catalogs = []
     review_stores = {}
     issues = []
     for target in targets:
         try:
+            if classic:
+                raw = st.text_input(
+                    target + " · category IDs (optional)",
+                    value=", ".join(map(str, j["cats"].get(target, []))),
+                    key=key + target + "catids",
+                    help="Separate IDs with commas. Blank uses the shop default for new products and preserves existing draft categories.",
+                )
+                cats[target] = category_ids(raw)
+                continue
             store = Store(target)
 
             @st.cache_data(ttl=900, show_spinner=False)
@@ -550,6 +579,8 @@ elif page == "Review":
         "Color",
         "Material",
     ]
+    if classic:
+        choices = list(OPTIONS)
     if catalogs:
         choices = list(dict.fromkeys(x for lst in catalogs for x in lst))
     start = j["attrs"] if gender == j["gender"] else attributes(gender, title)
@@ -557,15 +588,29 @@ elif page == "Review":
         "Variation attributes · choose in display order",
         choices,
         default=[x for x in start if x in choices],
-        key=key + "at" + gender,
+        key=key + "at" + gender + flow,
     )
     st.caption(
         "One variation · "
         + " → ".join("Any " + a for a in attrs)
-        + ". Each selected attribute includes all terms."
+        + (
+            ". Review the option lists below."
+            if classic
+            else ". Each selected attribute includes all terms."
+        )
     )
+    options = {}
+    if classic:
+        for attr in attrs:
+            default = j.get("options", {}).get(attr, OPTIONS.get(attr, []))
+            raw = st.text_input(
+                attr + " · values in order",
+                ", ".join(default),
+                key=key + "values" + attr,
+            )
+            options[attr] = [x.strip() for x in raw.split(",") if x.strip()]
     details = {}
-    for field in ["Material", "Color"]:
+    for field in [] if classic else ["Material", "Color"]:
         if field in attrs:
             continue
         v = next(
@@ -605,12 +650,18 @@ elif page == "Review":
         details=details,
         targets=targets,
         cats=cats,
+        classic=classic,
+        options=options,
     )
     if st.button("Check selected store catalogs"):
         for n in targets:
             try:
                 s = Store(n)
-                matches = s.duplicate(candidate)
+                if classic:
+                    check_title(s, candidate)
+                matches = (
+                    s.index_flags(candidate) if classic else s.duplicate(candidate)
+                )
                 st.write(
                     n, matches[:12] or "No matching title or indexed similarity found."
                 )
@@ -627,12 +678,15 @@ elif page == "Review":
                 raise ValueError(
                     "Store verification failed. Open Store catalog to retry. No upload sent."
                 )
-            if not targets or not all(cats.get(t) for t in targets):
+            if not targets or (not classic and not all(cats.get(t) for t in targets)):
                 raise ValueError(
                     "Select a connected store and category for each target."
                 )
-            for n in targets:
-                review_stores[n].attrs(candidate)
+            if classic:
+                local_attributes(candidate)
+            else:
+                for n in targets:
+                    review_stores[n].attrs(candidate)
             candidate.update(approved=True, status="Approved", ack=ack, results={})
             state.event(user, "", j["input"], "Approved", title)
             refresh(candidate)
@@ -719,6 +773,7 @@ elif page == "Uploads":
                     "Regular": valid[k]["price"],
                     "Sale": valid[k]["sale"],
                     "Stores": ", ".join(valid[k]["targets"]),
+                    "Method": "Classic" if valid[k].get("classic") else "Live catalog",
                 }
                 for k in chosen
             ],

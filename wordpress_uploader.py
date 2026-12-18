@@ -155,7 +155,7 @@ def make_session():
     session = requests.Session()
     session.headers.update(
         {
-            "User-Agent": "ProductStudio/2.3 (WooCommerce integration)",
+            "User-Agent": "ProductStudio/2.4 (WooCommerce integration)",
             "Accept": "application/json",
             "Accept-Language": "en-US,en;q=0.9",
         }
@@ -493,6 +493,10 @@ class Store:
         ):
             if r["id"] != exclude and key(r["name"]) == t:
                 raise Duplicate("Same title on " + self.name + " #" + str(r["id"]))
+        return self.index_flags(p, exclude)
+
+    def index_flags(self, p, exclude=0):
+        t = key(p["title"])
         flags = []
         for pid, (name, sig) in state.items("index:" + self.base):
             if int(pid) == exclude:
@@ -555,8 +559,16 @@ def wildcard(p, attrs, sku):
         sku=sku + "-V1",
         regular_price=price_text(p["price"]),
         sale_price=price_text(p["sale"]) if p.get("sale") else "",
-        attributes=[{"id": a["id"], "option": ""} for a in attrs if a["variation"]],
+        attributes=[
+            dict(({"id": a["id"]} if a.get("id") else {"name": a["name"]}), option="")
+            for a in attrs
+            if a["variation"]
+        ],
     )
+
+
+def identifier(a):
+    return a.get("id") or key(a.get("name", ""))
 
 
 def verify(parent, v, body, variation):
@@ -590,26 +602,29 @@ def verify(parent, v, body, variation):
         [i["id"] for i in parent["images"]] == [i["id"] for i in body["images"]],
         "photo order",
     )
-    check(
-        {c["id"] for c in parent["categories"]}
-        == {c["id"] for c in body["categories"]},
-        "categories",
-    )
+    if body.get("categories"):
+        check(
+            {c["id"] for c in parent["categories"]}
+            == {c["id"] for c in body["categories"]},
+            "categories",
+        )
 
     def attr(a):
-        return (a["id"], a["variation"], set(unescape(t) for t in a["options"]))
+        return (identifier(a), a["variation"], set(unescape(t) for t in a["options"]))
 
     check(
         [attr(a) for a in sorted(parent["attributes"], key=lambda x: x["position"])]
         == [attr(a) for a in body["attributes"]],
-        "global attributes",
+        "attribute order or values",
     )
     check(v["sku"] == variation["sku"] and v.get("status") == "publish", "variation")
     # WooCommerce omits wildcard entries from some REST responses.
-    allowed = {a["id"] for a in variation["attributes"]}
+    allowed = {identifier(a) for a in variation["attributes"]}
     check(
         bool(allowed)
-        and all(a["id"] in allowed and a["option"] == "" for a in v["attributes"]),
+        and all(
+            identifier(a) in allowed and a["option"] == "" for a in v["attributes"]
+        ),
         "wildcard",
     )
     check(parent.get("variations") == [v["id"]], "single linked variation")
@@ -622,11 +637,16 @@ def upload(store, p, cats, publish=False, ack=False):
     validation(p)
     if not p.get("approved"):
         raise ValueError("Review and approve this product first.")
-    if not cats:
+    classic = p.get("classic", False)
+    if classic:
+        from classic_upload import check_title, local_attributes, _upload_images
+    if not classic and not cats:
         raise ValueError("Choose a product category.")
     sku = sku_for(p["url"])
     path = "products"
     with locks[int(sku[-2:], 16) % len(locks)]:
+        if classic:
+            check_title(store, p)
         old = store.find(sku)
         if old:
             if not any(
@@ -641,12 +661,24 @@ def upload(store, p, cats, publish=False, ack=False):
                 )
             if old["type"] != "variable":
                 raise ValueError("Draft type changed. Review in WooCommerce.")
-        flags = store.duplicate(p, old["id"] if old else 0)
+        flags = (store.index_flags if classic else store.duplicate)(
+            p, old["id"] if old else 0
+        )
         if flags and not ack:
             raise ValueError("Possible duplicate: " + ", ".join(flags[:4]))
-        attrs = store.attrs(p)
+        attrs = local_attributes(p) if classic else store.attrs(p)
         body = build(p, attrs, cats, sku)
         variation = wildcard(p, attrs, sku)
+        if classic:
+            if not cats:
+                body.pop("categories")
+            body["images"] = _upload_images(store, p, old)
+            body["meta_data"].append(
+                {
+                    "key": "_yoast_wpseo_metadesc",
+                    "value": (" ".join([p["title"], *p["spec"].splitlines()]))[:155],
+                }
+            )
         is_new = not old
         if is_new:
             old = store.request("POST", path, json=body)
@@ -660,32 +692,39 @@ def upload(store, p, cats, publish=False, ack=False):
                 raise ValueError("Draft variation changed. Review manually.")
             return vs
 
-        vs = current()
-        photos = [i for i in p["photos"] if i["enabled"]]
-        photos.sort(key=lambda i: i["angle"] != "Front")
-        known = (
-            []
-            if is_new
-            else list(store.pages("wp/v2/media", parent=pid, media_type="image"))
-        )
-
-        def send(pair):
-            n, photo = pair
-            mid = next(
-                (m["id"] for m in known if photo["hash"][:12] in m["source_url"]), None
+        vs = [] if classic and is_new and old.get("variations") == [] else current()
+        if not classic:
+            photos = [i for i in p["photos"] if i["enabled"]]
+            photos.sort(key=lambda i: i["angle"] != "Front")
+            known = (
+                []
+                if is_new
+                else list(store.pages("wp/v2/media", parent=pid, media_type="image"))
             )
-            if not mid:
-                mid = store.media(pid, photo, p["title"], n)
-            suffix = (
-                photo["angle"] if photo["angle"] != "Unspecified" else "View " + str(n)
-            )
-            return {"id": mid, "alt": p["title"] + " — " + suffix}
 
-        with ThreadPoolExecutor(3) as pool:
-            body["images"] = list(pool.map(send, enumerate(photos, 1)))
-        if store.request("GET", route)["status"] != "draft":
-            raise ValueError("Draft status changed. Stopped.")
-        store.request("PUT", route, json=body)
+            def send(pair):
+                n, photo = pair
+                mid = next(
+                    (m["id"] for m in known if photo["hash"][:12] in m["source_url"]),
+                    None,
+                )
+                if not mid:
+                    mid = store.media(pid, photo, p["title"], n)
+                suffix = (
+                    photo["angle"]
+                    if photo["angle"] != "Unspecified"
+                    else "View " + str(n)
+                )
+                return {"id": mid, "alt": p["title"] + " — " + suffix}
+
+            with ThreadPoolExecutor(3) as pool:
+                body["images"] = list(pool.map(send, enumerate(photos, 1)))
+        if not (classic and is_new):
+            if store.request("GET", route)["status"] != "draft":
+                raise ValueError("Draft status changed. Stopped.")
+            store.request("PUT", route, json=body)
+        elif old.get("status") != "draft":
+            raise ValueError("Unexpected product status. Check store.")
         store.request(
             "PUT" if vs else "POST",
             vp + ("/" + str(vs[0]["id"]) if vs else ""),

@@ -5,7 +5,7 @@ from pipeline import prepare_product
 from http_client import canonical
 
 
-def enqueue(user, urls, mode, targets, limit, minimum, recheck=False):
+def enqueue(user, urls, mode, targets, limit, minimum, recheck=False, classic=True):
     count = 0
     for u in dict.fromkeys(urls):
         if not u.strip():
@@ -22,6 +22,7 @@ def enqueue(user, urls, mode, targets, limit, minimum, recheck=False):
             url=url,
             input=u.strip(),
             mode=mode,
+            classic=classic,
             targets=targets,
             status="Queued",
             limit=limit,
@@ -42,7 +43,7 @@ def load_job(actor, j, rules, prices, saved=None):
         j["targets_checked"] = {}
         records = {}
         stores = {}
-        for name in j["targets"]:
+        for name in [] if j.get("classic", True) else j["targets"]:
             try:
                 stores[name] = Store(name)
                 old = stores[name].find(sku_for(j["input"]))
@@ -53,7 +54,7 @@ def load_job(actor, j, rules, prices, saved=None):
                 j["targets_checked"][name] = "Check connection: " + str(e)[:500]
 
         def check(title):
-            for name in j["targets"]:
+            for name in [] if j.get("classic", True) else j["targets"]:
                 if name in j["targets_checked"]:
                     continue
                 try:
@@ -64,11 +65,15 @@ def load_job(actor, j, rules, prices, saved=None):
                     j["targets_checked"][name] = str(e)
                 except Exception as e:
                     j["targets_checked"][name] = "Check connection: " + str(e)[:500]
-            if j["targets"] and all(
-                j["targets_checked"]
-                .get(n, "")
-                .startswith(("Existing SKU", "Same title", "Indexed title"))
-                for n in j["targets"]
+            if (
+                not j.get("classic", True)
+                and j["targets"]
+                and all(
+                    j["targets_checked"]
+                    .get(n, "")
+                    .startswith(("Existing SKU", "Same title", "Indexed title"))
+                    for n in j["targets"]
+                )
             ):
                 raise Duplicate("All selected stores already have this SKU or title.")
 
