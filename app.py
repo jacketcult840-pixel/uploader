@@ -110,14 +110,14 @@ def reset(j):
 rules = state.get("settings", "rules", defaults())
 prices = state.get("settings", "prices", PRICES)
 st.sidebar.title("Product Studio")
-st.sidebar.caption("VERSION 2.2.3   /   " + user)
+st.sidebar.caption("VERSION 2.3   /   " + user)
 page = st.sidebar.radio(
     "Workspace",
     ["Import", "Review", "Uploads", "Rules", "Store catalog", "Activity"],
     label_visibility="collapsed",
 )
 st.sidebar.divider()
-st.sidebar.caption("Store access · last check within 3 minutes")
+st.sidebar.caption("Store access · last result")
 status_box = st.sidebar.empty()
 
 
@@ -129,7 +129,9 @@ def redraw():
 
 
 redraw()
-st.sidebar.caption("Store catalog → Check connection. Read checks do not test uploads.")
+st.sidebar.caption(
+    "Review loads the selected catalog automatically. Full checks are optional."
+)
 if not connected:
     st.sidebar.info("Preview mode. Add store keys in Secrets to upload.")
 if st.sidebar.button("Sign out"):
@@ -506,11 +508,9 @@ elif page == "Review":
         try:
             store = Store(target)
 
-            @st.cache_data(ttl=180, show_spinner=False)
+            @st.cache_data(ttl=900, show_spinner=False)
             def catalog(n, token):
-                check = Store(n)
-                check.probe(full=True)
-                return check.catalog()
+                return Store(n).review_catalog()
 
             if health(target).startswith("Failed"):
                 if not st.button(
@@ -520,7 +520,6 @@ elif page == "Review":
                         health(target)
                         + " · Check Store catalog for details or retry here."
                     )
-            if health(target) != "Read access verified":
                 catalog.clear(target, signature(target))
             tax, category = catalog(target, signature(target))
             store.cache["products/attributes"] = tax

@@ -41,27 +41,29 @@ def load_job(actor, j, rules, prices, saved=None):
     try:
         j["targets_checked"] = {}
         records = {}
+        stores = {}
         for name in j["targets"]:
             try:
-                old = Store(name).find(sku_for(j["input"]))
+                stores[name] = Store(name)
+                old = stores[name].find(sku_for(j["input"]))
                 records[name] = old
                 if old and old["status"] != "draft":
                     j["targets_checked"][name] = "Existing SKU #" + str(old["id"])
             except Exception as e:
-                j["targets_checked"][name] = "Check connection: " + str(e)[:100]
+                j["targets_checked"][name] = "Check connection: " + str(e)[:500]
 
         def check(title):
             for name in j["targets"]:
                 if name in j["targets_checked"]:
                     continue
                 try:
-                    s = Store(name)
+                    s = stores[name]
                     old = records.get(name)
                     s.duplicate({"title": title}, old["id"] if old else 0)
                 except Duplicate as e:
                     j["targets_checked"][name] = str(e)
                 except Exception as e:
-                    j["targets_checked"][name] = "Check connection: " + str(e)[:100]
+                    j["targets_checked"][name] = "Check connection: " + str(e)[:500]
             if j["targets"] and all(
                 j["targets_checked"]
                 .get(n, "")

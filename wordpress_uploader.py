@@ -125,6 +125,67 @@ def category_guess(cats, title, gender):
 
 
 import time, hashlib, json
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+
+class ReadRetry(Retry):
+    """Leave long delays to an operator. Never replay a refused request."""
+
+    def is_retry(self, method, status_code, has_retry_after=False):
+        return method == "GET" and status_code in self.status_forcelist
+
+    def sleep(self, response=None):
+        if response is not None and response.headers.get("Retry-After"):
+            from urllib3.exceptions import InvalidHeader
+
+            try:
+                delay = self.get_retry_after(response)
+            except InvalidHeader:
+                delay = None
+            if delay is None or delay > 10:
+                raise requests.exceptions.RetryError("Retry later")
+            time.sleep(delay)
+        else:
+            time.sleep(max(0.6, self.get_backoff_time()))
+
+
+def make_session():
+    """Product Studio uses the original session pool with separate write policy."""
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": "ProductStudio/2.3 (WooCommerce integration)",
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+    )
+    # No automatic retry on writes, including connect failures.
+    session.mount(
+        "https://", HTTPAdapter(max_retries=0, pool_connections=10, pool_maxsize=10)
+    )
+    return session
+
+
+def read_session():
+    session = make_session()
+    retry = ReadRetry(
+        total=3,
+        connect=3,
+        read=2,
+        status=3,
+        other=0,
+        backoff_factor=0.6,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+    session.mount(
+        "https://", HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
+    )
+    return session
+
 
 _health = {}
 
@@ -137,7 +198,10 @@ def signature(name):
 
 def health(name):
     stamp, label = _health.get(signature(name), (0, "Not verified"))
-    return label if time.monotonic() - stamp < 180 else "Not verified"
+    if not stamp:
+        return "Not checked"
+    age = int((time.monotonic() - stamp) // 60)
+    return label if age < 3 else f"Last check {age} min ago · {label}"
 
 
 def check_store(name):
@@ -171,14 +235,33 @@ class Store:
         if self.cfg.get("AUTH_MODE", "woo") not in ("woo", "wordpress"):
             raise ValueError("Use woo or wordpress for AUTH_MODE.")
         self.cache = {}
-        self.session = requests.Session()
+        self.session = read_session()
+        self.wp_session = read_session()
+        self.writers = threading.local()
+
+    def writer(self, wp):
+        # Each parallel media worker owns its own connection and cookies.
+        key = "wp" if wp else "wc"
+        if not hasattr(self.writers, key):
+            setattr(self.writers, key, make_session())
+        return getattr(self.writers, key)
+
+    def review_catalog(self):
+        result = self.catalog()
+        _health[self.token] = (time.monotonic(), "Catalog loaded")
+        return result
 
     def probe(self, full=False):
         for route in ("products", "products/attributes", "products/categories"):
             if full and route != "products":
                 self.taxonomy(route)
                 continue
-            rows = self.request("GET", route, params={"per_page": 1, "_fields": "id"})
+            params = (
+                {"per_page": 1, "orderby": "date", "order": "desc", "_fields": "id"}
+                if route == "products"
+                else {"per_page": 1, "_fields": "id"}
+            )
+            rows = self.request("GET", route, params=params)
             if not isinstance(rows, list):
                 _health[self.token] = (time.monotonic(), "Unexpected response")
                 raise ValueError("Expected a product catalog list at " + route)
@@ -207,10 +290,15 @@ class Store:
             else ("CK", "CS")
         )
         url = self.base + "/wp-json/" + ("" if wp else "wc/v3/") + path
-        fn = requests.request if wp else self.session.request
+        client = (
+            (self.wp_session if wp else self.session)
+            if verb == "GET"
+            else self.writer(wp)
+        )
+        fn = client.request
         try:
             redirected = False
-            for attempt in range(3):
+            for attempt in range(2):
                 res = fn(
                     verb,
                     url,
@@ -219,13 +307,8 @@ class Store:
                     allow_redirects=False,
                     **kw,
                 )
-                if verb != "GET" or attempt == 2:
+                if verb != "GET" or attempt == 1:
                     break
-                if res.status_code in (502, 503, 504) and not res.headers.get(
-                    "Retry-After"
-                ):
-                    time.sleep(0.6 * (attempt + 1))
-                    continue
                 if res.status_code in (301, 302, 307, 308) and not redirected:
                     original = urlsplit(url)
                     destination = urlsplit(
@@ -243,6 +326,8 @@ class Store:
                         url += "/"
                         continue
                 break
+        except requests.exceptions.RetryError:
+            raise ValueError("Store asked for a longer wait. Retry later.") from None
         except requests.RequestException as e:
             raise ValueError(
                 "Store connection failed. Verify store before retry. "
@@ -562,7 +647,8 @@ def upload(store, p, cats, publish=False, ack=False):
         attrs = store.attrs(p)
         body = build(p, attrs, cats, sku)
         variation = wildcard(p, attrs, sku)
-        if not old:
+        is_new = not old
+        if is_new:
             old = store.request("POST", path, json=body)
         pid = old["id"]
         route = f"products/{pid}"
@@ -577,7 +663,11 @@ def upload(store, p, cats, publish=False, ack=False):
         vs = current()
         photos = [i for i in p["photos"] if i["enabled"]]
         photos.sort(key=lambda i: i["angle"] != "Front")
-        known = list(store.pages("wp/v2/media", parent=pid, media_type="image"))
+        known = (
+            []
+            if is_new
+            else list(store.pages("wp/v2/media", parent=pid, media_type="image"))
+        )
 
         def send(pair):
             n, photo = pair
